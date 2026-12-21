@@ -1,114 +1,95 @@
-#!/usr/bin/env python3
-"""Run the minimal reproducible LNS/ALNS/HP-ALNS comparison."""
-
-from __future__ import annotations
+"""Run the HP-ALNS benchmark from this directory."""
+import os
+for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
+    os.environ[key] = '1'
 
 import argparse
-import csv
 import json
 import time
 from pathlib import Path
 
-from src.algorithms.alns import solve_alns
-from src.algorithms.eucdp_halns import solve_eucdp_halns
-from src.algorithms.lns import solve_lns
-from src.core.validator import validate_solution
-from src.utils.io import load_instance
+import clocklog as log
+import hp_alns
+import baselines
+from benchmark import load_instance, Solution, validate_solution
+
+B = {20: 0.6, 50: 2., 100: 5.}
+MAIN = ['MS', 'Dual', 'Extended', 'Full', 'Single', 'Static', 'NoRoute', 'NoPool']
 
 
-SOLVERS = {"LNS": solve_lns, "ALNS": solve_alns, "HP-ALNS": solve_eucdp_halns}
-SUMMARY_FIELDS = [
-    "instance", "method", "run", "seed", "iterations", "cost", "runtime_s",
-    "feasible", "ev_routes", "uav_customers", "ev_distance", "uav_distance",
-]
+def verify(x, events):
+    prev = float('inf')
+    last = 0
+    for t, c, _, r, u in events:
+        if not (last <= t <= B[x.n] and c < prev and (len(set(u)) == len(u))):
+            raise ValueError('Invalid time, cost sequence or duplicate sortie')
+        last, prev = (t, c)
+        result = validate_solution(Solution(r, set(u)), x, raise_error=True)
+        if abs(c - result['total_cost']) > 1e-06:
+            raise ValueError('Cost does not match route')
+    if not events:
+        raise ValueError('No feasible solution by cutoff')
+    return result
 
 
-def instance_paths(spec: str) -> list[Path]:
-    path = Path(spec)
-    if path.is_file():
-        return [path]
-    if path.is_dir():
-        files = sorted(path.glob("*.json"))
-        if files:
-            return files
-    raise FileNotFoundError(f"No JSON instance found at: {spec}")
+def measure(path, method, seed):
+    x = load_instance(path)
+    budget = B[x.n]
+    log.begin()
+    if method in MAIN[:3]:
+        k = 0
+        while time.process_time() - log.start < budget:
+            log.stage = str(k)
+            s = seed + 10000 * k
+            if method == 'MS':
+                baselines.multi_start(x, s)
+            elif method == 'Dual':
+                baselines.dual_adaptive(x, s, 3000)
+            else:
+                baselines.adapted_sissrs(x, s, 100000, budget)
+            k += 1
+    else:
+        hp_alns.solve(x, seed, budget, combine=method != 'NoPool', variant=method)
+    events = [[t, c, h, r, sorted(u)] for t, c, h, (r, u) in log.events if t <= budget]
+    verify(x, events)
+    return dict(instance=x.instance_id, n=x.n, method=method, seed=seed, budget=budget, events=events)
 
 
-def save_solution(path: Path, instance_id: str, method: str, run_id: int, seed: int, solution, report: dict) -> None:
-    payload = {
-        "instance": instance_id,
-        "method": method,
-        "run": run_id,
-        "seed": seed,
-        "cost": report["total_cost"],
-        "ev_routes": solution.ev_routes,
-        "uav_customers": sorted(solution.uav_customers),
-        "metadata": {
-            "initialization": solution.metadata.get("initialization", ""),
-            "runtime": solution.metadata.get("runtime", ""),
-        },
-    }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def save_history(path: Path, history: list[float]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["iteration", "best_cost"])
-        writer.writerows(enumerate(history))
-
-
-def main() -> None:
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--instances", default="data/c-B-20-k4-s1.json", help="One JSON file or a directory of JSON files.")
-    parser.add_argument("--methods", nargs="+", choices=SOLVERS, default=list(SOLVERS))
-    parser.add_argument("--iterations", type=int, default=1000)
-    parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--output", default="outputs")
+    parser.add_argument('task', nargs='?', choices=['one', 'demo', 'benchmark', 'study'], default='one')
+    parser.add_argument('--case', default='c-B-20-k4-s1', help='Instance ID, for one or demo')
+    parser.add_argument('--method', choices=MAIN, default='Full', help='Method for one')
+    parser.add_argument('--seed', type=int, default=2026, help='Seed for one, demo or benchmark')
     args = parser.parse_args()
-
-    output = Path(args.output)
-    solutions_dir = output / "solutions"
-    histories_dir = output / "histories"
-    solutions_dir.mkdir(parents=True, exist_ok=True)
-    histories_dir.mkdir(parents=True, exist_ok=True)
-    rows = []
-
-    for path in instance_paths(args.instances):
-        instance = load_instance(path)
-        for method in args.methods:
-            for run_id in range(args.repeats):
-                seed = args.seed + run_id
-                start = time.perf_counter()
-                solution = SOLVERS[method](instance, instance.params, seed=seed, iterations=args.iterations)
-                runtime = time.perf_counter() - start
-                report = validate_solution(solution, instance, raise_error=True)
-                stem = f"{instance.instance_id}__{method.replace('-', '_')}__r{run_id}"
-                save_solution(solutions_dir / f"{stem}.json", instance.instance_id, method, run_id, seed, solution, report)
-                save_history(histories_dir / f"{stem}.csv", list(solution.metadata.get("history", [report["total_cost"]])))
-                rows.append({
-                    "instance": instance.instance_id,
-                    "method": method,
-                    "run": run_id,
-                    "seed": seed,
-                    "iterations": args.iterations,
-                    "cost": report["total_cost"],
-                    "runtime_s": runtime,
-                    "feasible": report["is_feasible"],
-                    "ev_routes": report["num_ev_routes"],
-                    "uav_customers": report["num_uav_customers"],
-                    "ev_distance": report["ev_distance"],
-                    "uav_distance": report["uav_distance"],
-                })
-                print(f"{instance.instance_id:18s} {method:7s} run={run_id} cost={report['total_cost']:.3f}")
-
-    with (output / "summary.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"Saved reproducible outputs to {output.resolve()}")
+    cases = sorted(Path('data').glob('*.json'))
+    if len(cases) != 27:
+        parser.error('Run from the project root with all 27 JSON inputs.')
+    if args.task in ('one', 'demo'):
+        cases = [f for f in cases if f.stem == args.case]
+        if not cases:
+            parser.error('Unknown case. See instances.csv.')
+    methods = {'one': [args.method], 'demo': MAIN, 'benchmark': ['Full'], 'study': MAIN}[args.task]
+    seeds = range(2026, 2031) if args.task == 'study' else [args.seed]
+    output = Path('output') / args.task
+    output.mkdir(parents=True, exist_ok=True)
+    for path in cases:
+        for seed in seeds:
+            for method in methods:
+                target = output / f'{path.stem}_{seed}_{method}.json'
+                if args.task == 'study' and target.exists():
+                    record = json.loads(target.read_text())
+                    if (record['instance'], record['method'], record['seed']) != (path.stem, method, seed):
+                        raise ValueError(f'Unexpected record in {target}')
+                    verify(load_instance(path), record['events'])
+                    continue
+                result = measure(path, method, seed)
+                temp = target.with_suffix('.tmp')
+                temp.write_text(json.dumps(result, default=int, indent=2))
+                temp.replace(target)
+                _, cost, _, routes, sorties = result['events'][-1]
+                print(f'{target}   {cost:.4f} CU   {len(routes)} routes   {len(sorties)} sorties', flush=True)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

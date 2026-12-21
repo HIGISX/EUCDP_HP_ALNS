@@ -1,76 +1,64 @@
-# EUCDP HP-ALNS
+# HP-ALNS for electric vehicle–UAV collaborative delivery
 
-本项目保留论文核心比较所需的三种算法：LNS、ALNS 和 HP-ALNS，以及 27 个 EUCDP 基准实例。
+This repository contains the implementation and 27 synthetic benchmark instances for *HP-ALNS: A Hybrid Portfolio-Based Adaptive Large Neighborhood Search for Electric Vehicle–UAV Collaborative Delivery*.
 
-## 目录
+HP-ALNS jointly assigns customers to depot-based UAV sorties and multi-stop electric vehicle routes. It selects a starting plan from three constructions, adapts destroy and repair operators, and recombines routes through restricted set partitioning. The optimizer uses SciPy's bundled HiGHS solver.
 
-```text
-EUCDP_HP_ALNS_MRE/
-├── data/                  # 27 个输入实例（JSON）
-├── src/                   # 数据结构、目标函数、约束检查与算法
-├── run.py                 # 统一求解入口
-├── plot.py                # 路线与收敛曲线绘图入口
-├── eucdp_solver_LNS.py    # LNS 核心实现
-├── eucdp_solver_ALNS.py   # ALNS 核心实现
-└── requirements.txt
-```
+The repository root contains the revised implementation used for the CPU-time experiments. The [previous release](legacy/README.md) is self-contained and uses a fixed iteration count.
 
-## 环境安装
+[Benchmark data](data/) · [Instance manifest](instances.csv) · [HP-ALNS implementation](hp_alns.py) · [Legacy version](legacy/)
 
-建议使用 Python 3.10 或更高版本：
+## Quick start
 
-```bash
-python -m venv .venv
-# Windows: .venv\\Scripts\\activate
-# Linux/macOS: source .venv/bin/activate
+Use Python 3.12 in a fresh virtual environment. Run the following commands from the directory containing this README, with Python assertions enabled.
+
+```sh
 python -m pip install -r requirements.txt
+python benchmark.py
+python run.py
 ```
 
-## 1. 最小复现
+The command `python benchmark.py` reconstructs each instance from its generation seed and verifies the JSON data against `instances.csv`. The default run solves `c-B-20-k4-s1` with HP-ALNS and seed 2026. The terminal shows cost, EV route count and UAV sortie count. Open `output/one/c-B-20-k4-s1_2026_Full.json` for the routes.
 
-对一个 20 客户实例运行三种算法：
+Each entry of `events` contains elapsed process CPU seconds, incumbent cost in cost units (CU), stage, EV routes and UAV customer IDs, in that order. The final entry is the best feasible plan recorded by the cutoff. Node 0 is the depot. Every logged improvement is checked for complete and unique customer service, route closure, loads, UAV range and objective value.
 
-```bash
-python run.py --instances data/c-B-20-k4-s1.json --iterations 1000 --repeats 1
-```
+## Run the experiments
 
-输出会新建在 `outputs/`：
+| Command | Scope |
+| --- | --- |
+| `python run.py one --case rc-B-50-k6-s1 --method Full --seed 2027` | One selected case, method and seed |
+| `python run.py demo` | All eight configurations on one 20-customer case |
+| `python run.py benchmark` | HP-ALNS on all 27 cases with one seed |
+| `python run.py study` | All 27 cases × five matched seeds × eight configurations |
+| `python analyze.py` | After `study`, validate trajectories, summarize Tables 2–4 and generate convergence curves |
+| `python exact.py` | Nine small-instance optima and all scenarios for Tables 5–7 |
 
-- `summary.csv`：每次运行的成本、时间、EV/UAV 分配和距离；
-- `solutions/*.json`：可复核的最终路径与服务分配；
-- `histories/*.csv`：逐迭代最优目标值。
+The study has a nominal budget of 2,736 CPU seconds plus overhead. It resumes from validated files under `output/study/`. Use a fresh output directory after code or environment changes. Other commands replace their own outputs. The analysis writes CSV files and `convergence.pdf` to `output/summary_study/`. Exact solutions and scenario summaries are written to `output/exact/`. No precomputed results are required.
 
-固定的 `--seed` 保证同一软件环境下可重复运行。快速检查可将 `--iterations` 改为 20。
+| Method label | Configuration |
+| --- | --- |
+| Full | HP-ALNS |
+| MS | Multi-start ALNS |
+| Dual | Dual-adaptive ALNS |
+| Extended | Adapted SISSRs, our EUCDP adaptation of [Nguyen et al. (2022)](https://doi.org/10.1016/j.ejor.2021.07.008) |
+| Single | Only the UAV-aware nearest-neighbor starting plan |
+| Static | Fixed operator weights |
+| NoRoute | Route-aware removal disabled |
+| NoPool | Route pool and recombination disabled |
 
-## 2. 运行全部 27 个实例
+## Benchmark design
 
-```bash
-python run.py --instances data --iterations 50000 --repeats 20 --seed 2026
-```
+The JSON files under `data/` are the reference inputs. Each combination of layout (r random, c clustered, rc mixed) and size (20, 50, 100 customers) has three cases. The third clustered 20-customer case uses its internal seed 4 and ID `c-B-20-k4-s4`. The same input is named `c-B-20-k4-s3.json` in the legacy dataset. Instance seeds govern generation. Search seeds govern the randomized algorithm.
 
-也可只运行指定算法：
+- The depot and customer records contain coordinates. Customer fields `q` and `li` are demand and UAV eligibility. Each eligible UAV delivery is a separate round trip from the depot.
+- `Q_ev` and `Q_uav` are payload capacities. `L_uav` limits round-trip flight length. Benchmark EVs start with sufficient charge. No charging decisions are modeled.
+- Each EV route costs `f_ev` plus `a_ev` times its ground length. The default ground length is Euclidean length multiplied by `rho = 1.3`. A UAV sortie costs `f_uav` plus `a_uav` times its Euclidean round-trip distance.
+- The heuristic entry point uses these baseline distances. The exact scenario script varies prices, payload, capacity, EV and UAV range, and ground distances one factor at a time. It enumerates feasible EV subsets, obtains their shortest tours by dynamic programming and solves a full set-partitioning model. Scenario means include feasible cases only.
 
-```bash
-python run.py --instances data --methods HP-ALNS --iterations 50000 --repeats 20
-```
+## Timing and interpretation
 
-## 3. 绘图
+The study uses seeds 2026–2030 and process CPU cutoffs of 0.6, 2 and 5 seconds for 20, 50 and 100 customers, respectively. Timed work includes construction, search and recombination. A running operation may finish after the cutoff. Only improvements recorded by the cutoff count. Each method runs serially. MS and Dual restart after 3,000 iterations with a seed increment of 10,000. Each HP-ALNS recombination call has a wall-time limit of 8% of the nominal CPU budget. Hardware, system load and software versions can change the result of a timed search even with fixed seeds.
 
-先运行求解代码，再执行：
+The analysis averages five runs per instance before paired comparisons. Positive reductions and wins favor HP-ALNS. Absolute differences up to 0.000001 CU count as ties. The exact two-sided signed-rank test excludes zero differences and assigns midranks to tied magnitudes. Holm adjustment covers the three included comparisons and the four ablations separately. The original analysis also included two historical comparators in the first family, so adjusted values can differ.
 
-```bash
-python plot.py --instance data/c-B-20-k4-s1.json --output outputs --figures figures
-```
-
-绘图脚本会生成：
-
-- `figures/c-B-20-k4-s1__routes.png/.pdf`：LNS、ALNS、HP-ALNS 路径与分配对比；
-- `figures/c-B-20-k4-s1__convergence.png/.pdf`：三种算法的收敛曲线。
-
-## 复现说明
-
-- 目标函数与可行性检查集中在 `src/core/`，三种算法使用同一套计算逻辑。
-- 客户编号从 1 开始，0 表示仓库；EV 路径必须以 0 起止。
-- UAV 客户采用仓库—客户—仓库的独立往返任务，并检查载荷与航程约束。
-- `run.py` 在保存结果前会强制执行完整可行性检查；不可行解会直接报错。
-- 正式论文实验应统一算法预算、迭代次数、重复次数和随机种子集合。
+The root scripts cover the main benchmark, ablations and exact scenarios. The repository excludes auxiliary datasets, separate exploratory runs, precomputed results and generated figures. See [legacy/README.md](legacy/README.md) for the earlier iteration-based experiments.
